@@ -20,7 +20,7 @@ export function parseYouTube(value) {
     else if (listPattern.test(input)) playlistId = input;
     else {
         const url = httpUrl(input);
-        if (!youtubeHosts.has(url.hostname) || url.port) throw new Error('Enter a YouTube link or ID.');
+        if (!youtubeHosts.has(url.hostname.toLowerCase()) || url.port) throw new Error('Enter a YouTube link or ID.');
         const parts = url.pathname.split('/').filter(Boolean);
         if (url.hostname === 'youtu.be' && parts.length === 1) videoId = parts[0];
         else if (url.pathname === '/watch') videoId = url.searchParams.get('v');
@@ -34,6 +34,14 @@ export function parseYouTube(value) {
     if (videoId) url.searchParams.set('v', videoId);
     if (playlistId) url.searchParams.set('list', playlistId);
     return { videoId: videoId || null, playlistId: playlistId || null, url: url.href };
+}
+
+export function parseYouTubePlaylist(value) {
+    const parsed = parseYouTube(value);
+    if (!parsed.playlistId) {
+        throw new Error('Enter a YouTube playlist URL or playlist ID.');
+    }
+    return parsed;
 }
 
 export function normalizeTrack(input) {

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseYouTube, httpUrl, normalizeTrack } from '../src/media.js';
+import { parseYouTube, parseYouTubePlaylist, httpUrl, normalizeTrack } from '../src/media.js';
 import { createPlaylists } from '../src/playlists.js';
 import { createPlayer, localTracks } from '../src/player.js';
 
@@ -193,4 +193,196 @@ test('local playback releases the old object URL on navigation, queue replacemen
     player.dispose();
     assert.deepEqual(revoked, ['blob:a.flac', 'blob:b.mp3', 'blob:a.flac', 'blob:b.mp3']);
     assert.equal(audio.src, '');
+});
+
+test('parseYouTubePlaylist accepts playlist URLs/IDs and rejects unsafe schemes or single videos', () => {
+    assert.deepEqual(parseYouTubePlaylist('https://www.youtube.com/playlist?list=' + list), {
+        videoId: null, playlistId: list, url: 'https://www.youtube.com/playlist?list=' + list,
+    });
+    assert.deepEqual(parseYouTubePlaylist('https://music.youtube.com/watch?v=' + video + '&list=' + list), {
+        videoId: video, playlistId: list, url: 'https://www.youtube.com/watch?v=' + video + '&list=' + list,
+    });
+    assert.deepEqual(parseYouTubePlaylist('https://youtu.be/' + video + '?list=OLAK5uy_abcDEF12345'), {
+        videoId: video, playlistId: 'OLAK5uy_abcDEF12345', url: 'https://www.youtube.com/watch?v=' + video + '&list=OLAK5uy_abcDEF12345',
+    });
+    assert.equal(parseYouTubePlaylist('PL0123456789abcdef').playlistId, 'PL0123456789abcdef');
+    for (const bad of ['javascript:alert(1)', 'data:text/html,hi', 'file:///playlist', 'https://www.youtube.com/watch?v=' + video, video]) {
+        assert.throws(() => parseYouTubePlaylist(bad));
+    }
+});
+
+test('playlist next() and previous() step through YouTube playlist items cleanly', async () => {
+    const { player, frames } = setup({ origin: 'http://127.0.0.1:8010' });
+    class PlaylistPlayer extends frames.constructor {}
+    const { player: plPlayer, frames: plFrames } = (() => {
+        const audio = new Audio();
+        const created = [];
+        class Player {
+            constructor(element, config) {
+                this.config = config;
+                this.calls = [];
+                created.push(this);
+            }
+            playVideo() { this.calls.push('playVideo'); }
+            pauseVideo() { this.calls.push('pauseVideo'); }
+            setVolume() {}
+            seekTo() {}
+            setLoop() {}
+            setShuffle() {}
+            loadPlaylist(arg) { this.loadedPlaylist = arg; }
+            nextVideo() { this.calls.push('nextVideo'); }
+            previousVideo() { this.calls.push('previousVideo'); }
+            destroy() { this.destroyed = true; }
+        }
+        return {
+            player: createPlayer({ audio, mount: () => ({ remove() {} }), getYouTube: async () => ({ Player }) }),
+            frames: created,
+        };
+    })();
+    plPlayer.setQueue([{ kind: 'youtube', url: 'https://www.youtube.com/playlist?list=' + list, title: 'Mix' }]);
+    await plPlayer.playAt(0);
+    assert.equal(plPlayer.snapshot().isPlaylist, true);
+    const frame = plFrames[0];
+    frame.config.events.onReady({ target: frame });
+    assert.deepEqual(frame.loadedPlaylist, { list, listType: 'playlist' });
+    plPlayer.next();
+    plPlayer.previous();
+    assert.ok(frame.calls.includes('nextVideo'));
+    assert.ok(frame.calls.includes('previousVideo'));
+    plPlayer.dispose();
+    player.dispose();
+});
+
+test('mountMusicPlayer registers #lpe_rail, floating FAB/popover, and imports YouTube playlists safely', async () => {
+    const { mountMusicPlayer } = await import('../index.js');
+    class FakeEl extends EventTarget {
+        constructor(tag) {
+            super();
+            this.tagName = tag.toUpperCase();
+            this.children = [];
+            this.attributes = new Map();
+            this.dataset = {};
+            this.style = {};
+            this.hidden = false;
+            this.disabled = false;
+            this.value = '';
+            this.textContent = '';
+            this.id = '';
+            this.className = '';
+            this.classList = {
+                _set: new Set(),
+                add: (...c) => c.forEach(x => this.classList._set.add(x)),
+                remove: (...c) => c.forEach(x => this.classList._set.delete(x)),
+                toggle: (c, force) => {
+                    const has = force === undefined ? !this.classList._set.has(c) : Boolean(force);
+                    if (has) this.classList._set.add(c); else this.classList._set.delete(c);
+                    return has;
+                },
+                contains: c => this.classList._set.has(c),
+            };
+        }
+        set href(v) { this.setAttribute('href', v); }
+        get href() { return this.getAttribute('href') ?? ''; }
+        setAttribute(k, v) {
+            this.attributes.set(k, String(v));
+            if (k.startsWith('data-')) this.dataset[k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = String(v);
+            if (k === 'id') this.id = String(v);
+        }
+        getAttribute(k) { return this.attributes.get(k) ?? null; }
+        removeAttribute(k) { this.attributes.delete(k); }
+        append(...nodes) { for (const n of nodes) { if (n) { n.parentNode = this; this.children.push(n); } } }
+        replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
+        remove() {
+            if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(c => c !== this);
+        }
+        querySelectorAll(sel) {
+            const out = [];
+            const walk = node => {
+                for (const c of node.children || []) {
+                    if (matches(c, sel)) out.push(c);
+                    walk(c);
+                }
+            };
+            walk(this);
+            return out;
+        }
+        querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+        set innerHTML(markup) {
+            this.children = [];
+            // Minimal parser sufficient for finding [data-field], [data-action], audio, form, elements
+            const addFake = (tag, attrs = {}) => {
+                const el = new FakeEl(tag);
+                for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+                this.append(el);
+                return el;
+            };
+            for (const m of String(markup).matchAll(/data-(field|action)="([^"]+)"/g)) {
+                const tag = m[1] === 'action' ? 'button' : (m[2] === 'youtube' ? 'a' : (m[2] === 'lists' ? 'select' : (m[2] === 'tracks' || m[2] === 'local' ? 'ol' : 'input')));
+                addFake(tag, { [`data-${m[1]}`]: m[2] });
+            }
+            const audioEl = addFake('audio');
+            audioEl.pause = () => {};
+            audioEl.load = () => {};
+            const f = addFake('form');
+            f.reset = () => {};
+            f.elements = { url: { focus() {} }, namedItem: () => ({ value: '' }) };
+            const sub = new FakeEl('button');
+            sub.setAttribute('type', 'submit');
+            f.append(sub);
+        }
+        get innerHTML() { return ''; }
+    }
+    function matches(el, sel) {
+        if (/^[a-z]+$/i.test(sel)) return el.tagName.toLowerCase() === sel.toLowerCase();
+        if (sel === '[type="submit"]') return el.getAttribute('type') === 'submit';
+        const attr = sel.match(/^\[([^=\]]+)="([^"]*)"\]$/);
+        if (attr) return el.getAttribute(attr[1]) === attr[2];
+        return false;
+    }
+    const body = new FakeEl('body');
+    const doc = Object.assign(new EventTarget(), {
+        body,
+        activeElement: null,
+        scripts: [],
+        head: new FakeEl('head'),
+        createElement: tag => new FakeEl(tag),
+    });
+    const storage = new Map();
+    const railActions = new Map();
+    const win = Object.assign(new EventTarget(), {
+        location: { origin: 'http://127.0.0.1:8010' },
+        localStorage: { getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, String(v)) },
+        URL: { createObjectURL: () => 'blob:x', revokeObjectURL() {} },
+        setInterval: () => 1, clearInterval() {},
+        setTimeout, clearTimeout,
+        confirm: () => true,
+        YT: { Player: class { constructor(_, c) { this.c = c; queueMicrotask(() => c?.events?.onReady?.({ target: this })); } setVolume() {} setLoop() {} setShuffle() {} loadPlaylist() {} playVideo() {} destroy() {} } },
+        __lpeApi: {
+            registerRailAction: spec => railActions.set(spec.id, spec),
+            unregisterRailAction: id => railActions.delete(id),
+            syncRailExtensions() {},
+            getState: () => ({ world: { ct: 1 } }),
+        },
+    });
+    const api = mountMusicPlayer({ win, doc, host: body });
+    assert.ok(railActions.has('music-player'));
+    assert.equal(api.isOpen(), false);
+    const fab = body.children.find(n => n.id === 'lpe_music_fab');
+    assert.ok(fab);
+    fab.dispatchEvent(new Event('click'));
+    assert.equal(api.isOpen(), true);
+
+    const impRes = await api.importYouTubePlaylist('https://www.youtube.com/playlist?list=' + list);
+    assert.equal(impRes.ok, true);
+    assert.equal(impRes.url, 'https://www.youtube.com/playlist?list=' + list);
+
+    const popover = body.children.find(n => n.id === 'lpe_music_popover');
+    const ytLink = popover.querySelector('[data-field="youtube"]');
+    assert.equal(ytLink.hidden, false);
+    assert.equal(ytLink.getAttribute('href'), 'https://www.youtube.com/playlist?list=' + list);
+
+    await assert.rejects(() => api.importYouTubePlaylist('javascript:alert(1)'));
+    api.dispose();
+    assert.equal(railActions.has('music-player'), false);
+    assert.equal(win.__lpeMusicPlayerApi, undefined);
 });

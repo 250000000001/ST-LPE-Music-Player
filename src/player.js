@@ -6,10 +6,11 @@ const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
 export function createPlayer({ audio, mount, getYouTube, objectUrls = URL, origin, random = Math.random,
     onChange = () => {}, readyTimeout = 12000 }) {
     let queue = [], index = -1, volume = 0.7, repeat = false, shuffle = false, disposed = false;
-    let epoch = 0, yt, surface, blob, detachAudio, timer;
+    let epoch = 0, yt, surface, blob, detachAudio, timer, activePlaylistId = null;
     let phase = 'idle', notice = '', link = null, wantsPlayback = false;
     const current = () => queue[index];
     const snapshot = () => ({ track: current(), index, length: queue.length, phase, notice, link,
+        isPlaylist: Boolean(activePlaylistId),
         volume, repeat, shuffle, elapsed: yt?.getCurrentTime?.() ?? (current()?.kind === 'youtube' ? 0 : audio.currentTime),
         duration: yt?.getDuration?.() ?? (current()?.kind === 'youtube' ? 0 : audio.duration) });
     const emit = () => { if (!disposed) onChange(snapshot()); };
@@ -24,6 +25,7 @@ export function createPlayer({ audio, mount, getYouTube, objectUrls = URL, origi
         audio.load();
         yt?.destroy?.();
         yt = undefined;
+        activePlaylistId = null;
         surface?.remove();
         surface = undefined;
         if (blob) objectUrls.revokeObjectURL(blob);
@@ -59,6 +61,7 @@ export function createPlayer({ audio, mount, getYouTube, objectUrls = URL, origi
     }
     async function startYouTube(track, request) {
         const parsed = parseYouTube(track.url);
+        activePlaylistId = parsed.playlistId;
         link = parsed.url;
         emit();
         const YT = await getYouTube();
@@ -84,8 +87,15 @@ export function createPlayer({ audio, mount, getYouTube, objectUrls = URL, origi
                     if (parsed.playlistId) {
                         target.setLoop?.(repeat);
                         target.setShuffle?.(shuffle);
+                        if (!parsed.videoId) {
+                            if (wantsPlayback && typeof target.loadPlaylist === 'function') {
+                                target.loadPlaylist({ list: parsed.playlistId, listType: 'playlist' });
+                            } else if (!wantsPlayback && typeof target.cuePlaylist === 'function') {
+                                target.cuePlaylist({ list: parsed.playlistId, listType: 'playlist' });
+                            }
+                        }
                     }
-                    if (wantsPlayback) target.playVideo();
+                    if (wantsPlayback) target.playVideo?.();
                     if (phase === 'loading') state('paused');
                 },
                 onAutoplayBlocked: () => {
@@ -153,6 +163,22 @@ export function createPlayer({ audio, mount, getYouTube, objectUrls = URL, origi
     }
     function step(direction) {
         if (!queue.length || disposed) return;
+        if (yt && activePlaylistId) {
+            const items = yt.getPlaylist?.();
+            const plIdx = yt.getPlaylistIndex?.();
+            const hasInternalNext = !Array.isArray(items) || !Number.isInteger(plIdx)
+                || (direction > 0 ? plIdx < items.length - 1 : plIdx > 0);
+            if (queue.length === 1 || hasInternalNext) {
+                if (direction > 0 && typeof yt.nextVideo === 'function') {
+                    yt.nextVideo();
+                    return true;
+                }
+                if (direction < 0 && typeof yt.previousVideo === 'function') {
+                    yt.previousVideo();
+                    return true;
+                }
+            }
+        }
         const next = shuffle && direction > 0 && queue.length > 1
             ? (index + 1 + Math.floor(random() * (queue.length - 1))) % queue.length
             : index < 0 ? (direction < 0 ? queue.length - 1 : 0) : (index + direction + queue.length) % queue.length;

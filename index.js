@@ -1,15 +1,30 @@
 import { createPlayer, localTracks } from './src/player.js';
 import { createPlaylists } from './src/playlists.js';
+import { parseYouTubePlaylist } from './src/media.js';
 import { loadYouTube } from './src/youtube.js';
 
 const storageKey = 'st-lpe-music-player:v1';
+const fabPosKey = 'st-lpe-music-player:fab-pos:v1';
 const markup = `
-<summary>LPE Music Player</summary>
+<div class="lpe-music-popover-bar">
+    <div class="lpe-music-brand">
+        <span class="lpe-music-crest" aria-hidden="true">✦</span>
+        <div>
+            <strong>Aetherius Music Box</strong>
+            <small>Curated Playlists &amp; Local Audio</small>
+        </div>
+    </div>
+    <button data-action="close-popover" type="button" class="lpe-music-close" aria-label="Close Music Player" title="Close Music Player">×</button>
+</div>
+<div class="lpe-music-yt-import" role="region" aria-label="One-click YouTube playlist import">
+    <input data-field="yt-playlist-url" type="url" maxlength="2048" placeholder="Paste YouTube playlist URL (youtube.com/playlist?list=…, watch?v=…&amp;list=…, or PL… / OLAK… ID)" aria-label="YouTube playlist URL or ID">
+    <button data-action="import-yt-playlist" type="button" class="lpe-music-btn-gold">Import YouTube Playlist</button>
+</div>
 <div class="lpe-music-layout">
     <section class="lpe-music-pane" aria-label="Player">
         <div class="lpe-music-now"><span aria-hidden="true">✦</span> <strong data-field="now">No track selected</strong></div>
         <p data-field="notice" role="status"></p>
-        <a data-field="youtube" target="_blank" rel="noopener noreferrer" hidden>Open on YouTube ↗</a>
+        <a data-field="youtube" class="lpe-music-yt-fallback" target="_blank" rel="noopener noreferrer" hidden>Open on YouTube ↗</a>
         <div data-field="embed" class="lpe-music-embed"></div>
         <audio preload="none"></audio>
         <div class="lpe-music-row">
@@ -59,11 +74,29 @@ const markup = `
 const time = value => Number.isFinite(value) && value >= 0
     ? Math.floor(value / 60) + ':' + String(Math.floor(value % 60)).padStart(2, '0') : '—';
 
-export function mountMusicPlayer({ win, doc, host }) {
+export function mountMusicPlayer({ win, doc, host, lpeApi } = {}) {
     win.__lpeMusicPlayerApi?.dispose?.();
-    const root = doc.createElement('details');
-    root.className = 'lpe-music-panel' + (host === doc.body ? ' lpe-music-standalone' : '');
+    const popover = doc.createElement('section');
+    popover.id = 'lpe_music_popover';
+    popover.className = 'lpe-music-popover';
+    popover.setAttribute('aria-label', 'LPE Music Player');
+    popover.hidden = true;
+
+    const root = doc.createElement('div');
+    root.className = 'lpe-music-panel';
     root.innerHTML = markup;
+    popover.append(root);
+
+    const fab = doc.createElement('button');
+    fab.id = 'lpe_music_fab';
+    fab.type = 'button';
+    fab.className = 'lpe-music-fab';
+    fab.title = 'Toggle LPE Music Player';
+    fab.setAttribute('aria-label', 'Toggle LPE Music Player');
+    fab.setAttribute('aria-expanded', 'false');
+    fab.setAttribute('aria-controls', 'lpe_music_popover');
+    fab.innerHTML = '<span class="lpe-music-fab-icon" aria-hidden="true">♪</span><span class="lpe-music-fab-label">Music</span>';
+
     const field = name => root.querySelector('[data-field="' + name + '"]');
     const action = name => root.querySelector('[data-action="' + name + '"]');
     const feedback = field('feedback');
@@ -71,26 +104,43 @@ export function mountMusicPlayer({ win, doc, host }) {
     let initial, loadError = false;
     try { initial = JSON.parse(win.localStorage.getItem(storageKey) ?? 'null'); }
     catch { loadError = true; }
-    const options = { initial, id: () => Array.from(win.crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join(''),
-        save: data => win.localStorage.setItem(storageKey, JSON.stringify(data)) };
+    const idGen = () => {
+        if (win.crypto?.getRandomValues) {
+            return Array.from(win.crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
+        }
+        return String(Date.now()) + '-' + Math.random().toString(16).slice(2);
+    };
+    const options = { initial, id: idGen,
+        save: data => { try { win.localStorage.setItem(storageKey, JSON.stringify(data)); } catch { /* ignore */ } } };
     let library;
     try { library = createPlaylists(options); }
     catch { loadError = true; library = createPlaylists({ ...options, initial: undefined }); }
     let queueType, picked = [], editing, disposed = false;
     const downloads = new Map();
     const events = new AbortController();
-    const listen = (node, name, fn) => node.addEventListener(name, fn, { signal: events.signal });
+    const listen = (node, name, fn, opts) => node.addEventListener(name, fn, { signal: events.signal, ...(opts || {}) });
     const safe = fn => async (...args) => {
         feedback.textContent = '';
-        try { await fn(...args); }
-        catch (error) { if (!disposed) feedback.textContent = error.message; }
+        try { return await fn(...args); }
+        catch (error) { if (!disposed) feedback.textContent = error.message; return false; }
     };
     const active = () => {
         const snapshot = library.snapshot();
         return snapshot.playlists.find(list => list.id === snapshot.activeId);
     };
+    const isOpen = () => !popover.hidden;
+    const getLpe = () => lpeApi ?? win.__lpeApi;
+    const syncRail = () => {
+        try { getLpe()?.syncRailExtensions?.(); } catch { /* ignore */ }
+    };
+    function setOpen(nextOpen) {
+        popover.hidden = !nextOpen;
+        fab.setAttribute('aria-expanded', String(Boolean(nextOpen)));
+        fab.classList.toggle('is-open', Boolean(nextOpen));
+        syncRail();
+    }
     const player = createPlayer({
-        audio: root.querySelector('audio'), objectUrls: win.URL, origin: win.location.origin,
+        audio: root.querySelector('audio'), objectUrls: win.URL, origin: win.location?.origin || 'http://127.0.0.1',
         getYouTube: () => loadYouTube(win, doc),
         mount: () => {
             const surface = doc.createElement('div');
@@ -110,7 +160,8 @@ export function mountMusicPlayer({ win, doc, host }) {
         else link.removeAttribute('href');
         action('play').textContent = state.phase === 'playing' ? 'Pause' : 'Play';
         action('play').disabled = state.phase === 'loading' || (!picked.length && !active()?.tracks.length && !state.track);
-        action('prev').disabled = action('next').disabled = state.length < 2;
+        action('prev').disabled = action('next').disabled = state.length < 2 && !state.isPlaylist;
+        fab.classList.toggle('is-playing', state.phase === 'playing');
         drawTime(state);
     }
     function drawTime({ duration, elapsed }) {
@@ -139,6 +190,28 @@ export function mountMusicPlayer({ win, doc, host }) {
         if (queueType === 'curated') { queueType = undefined; player.setQueue([]); }
         if (reset) resetForm();
         render();
+    }
+    async function importYouTubePlaylist(rawUrl) {
+        const parsed = parseYouTubePlaylist(rawUrl);
+        const label = 'YouTube Playlist · ' + parsed.playlistId.slice(0, 14);
+        let targetIndex = 0;
+        update(() => {
+            const snap = library.snapshot();
+            let listId = snap.playlists.find(l => l.tracks.some(t => t.kind === 'youtube' && t.url === parsed.url))?.id;
+            if (!listId) {
+                listId = library.create(label);
+                library.putTrack({ kind: 'youtube', url: parsed.url, title: label, mood: 'Playlist' });
+                targetIndex = 0;
+            } else {
+                library.select(listId);
+                const listObj = library.snapshot().playlists.find(l => l.id === listId);
+                targetIndex = Math.max(0, listObj.tracks.findIndex(t => t.kind === 'youtube' && t.url === parsed.url));
+            }
+        });
+        feedback.textContent = 'Playlist queued: ' + label;
+        setOpen(true);
+        const ok = await play('curated', targetIndex);
+        return { ok, url: parsed.url, playlistId: parsed.playlistId };
     }
     function button(label, callback, disabled = false) {
         const btn = doc.createElement('button');
@@ -198,6 +271,8 @@ export function mountMusicPlayer({ win, doc, host }) {
     }
 
     for (const [name, fn] of [
+        ['close-popover', () => setOpen(false)],
+        ['import-yt-playlist', () => importYouTubePlaylist(field('yt-playlist-url').value)],
         ['create', () => update(() => library.create(field('name').value))],
         ['rename', () => update(() => library.rename(field('name').value))],
         ['delete', () => { if (win.confirm('Delete this playlist?')) update(library.remove); }],
@@ -217,6 +292,12 @@ export function mountMusicPlayer({ win, doc, host }) {
             downloads.set(url, win.setTimeout(() => { win.URL.revokeObjectURL(url); downloads.delete(url); }, 1000));
         }],
     ]) listen(action(name), 'click', safe(fn));
+    listen(field('yt-playlist-url'), 'keydown', event => {
+        if (event.key === 'Enter') {
+            event.preventDefault();
+            safe(() => importYouTubePlaylist(field('yt-playlist-url').value))();
+        }
+    });
     listen(field('lists'), 'change', safe(() => update(() => library.select(field('lists').value))));
     listen(form, 'submit', safe(event => {
         event.preventDefault();
@@ -242,27 +323,120 @@ export function mountMusicPlayer({ win, doc, host }) {
     listen(field('shuffle'), 'change', event => player.setShuffle(event.target.checked));
     listen(field('volume'), 'input', event => player.setVolume(event.target.value / 100));
     listen(field('seek'), 'input', event => player.seek(event.target.value));
-    const interval = win.setInterval(() => { if (root.open) drawTime(player.snapshot()); }, 300);
+    listen(doc, 'keydown', event => {
+        if (event.key === 'Escape' && isOpen()) setOpen(false);
+    });
+
+    // Draggable FAB with persistent viewport coordinates
+    try {
+        const savedPos = JSON.parse(win.localStorage.getItem(fabPosKey) || 'null');
+        if (savedPos && Number.isFinite(savedPos.left) && Number.isFinite(savedPos.bottom)) {
+            fab.style.left = Math.max(8, savedPos.left) + 'px';
+            fab.style.bottom = Math.max(8, savedPos.bottom) + 'px';
+            fab.style.right = 'auto';
+        }
+    } catch { /* ignore */ }
+    let dragState = null;
+    let suppressFabClick = false;
+    listen(fab, 'pointerdown', event => {
+        if (event.button !== 0 || event.isPrimary === false) return;
+        const rect = fab.getBoundingClientRect?.();
+        if (!rect) return;
+        dragState = { id: event.pointerId, sx: event.clientX, sy: event.clientY, left: rect.left, bottom: Math.max(8, (win.innerHeight || 720) - rect.bottom), moved: false };
+        fab.setPointerCapture?.(event.pointerId);
+    });
+    listen(fab, 'pointermove', event => {
+        if (!dragState || event.pointerId !== dragState.id) return;
+        const dx = event.clientX - dragState.sx;
+        const dy = event.clientY - dragState.sy;
+        if (!dragState.moved && Math.hypot(dx, dy) < 5) return;
+        dragState.moved = true;
+        const w = win.innerWidth || 1280;
+        const h = win.innerHeight || 720;
+        const nextLeft = Math.round(Math.max(8, Math.min(w - (fab.offsetWidth || 88) - 8, dragState.left + dx)));
+        const nextBottom = Math.round(Math.max(8, Math.min(h - (fab.offsetHeight || 40) - 8, dragState.bottom - dy)));
+        fab.style.left = nextLeft + 'px';
+        fab.style.bottom = nextBottom + 'px';
+        fab.style.right = 'auto';
+    });
+    const finishFabDrag = event => {
+        if (!dragState || event.pointerId !== dragState.id) return;
+        if (dragState.moved) {
+            suppressFabClick = true;
+            try {
+                win.localStorage.setItem(fabPosKey, JSON.stringify({
+                    left: parseInt(fab.style.left, 10) || 18,
+                    bottom: parseInt(fab.style.bottom, 10) || 18,
+                }));
+            } catch { /* ignore */ }
+        }
+        dragState = null;
+    };
+    listen(fab, 'pointerup', finishFabDrag);
+    listen(fab, 'pointercancel', finishFabDrag);
+    listen(fab, 'click', () => {
+        if (suppressFabClick) { suppressFabClick = false; return; }
+        setOpen(!isOpen());
+    });
+
+    const interval = win.setInterval(() => { if (isOpen()) drawTime(player.snapshot()); }, 300);
     const off = win.__lpeV2Api?.on?.('CHAT_LOADED', () => player.pause());
+
+    let fallbackSettings = null;
+    const registerOnRail = () => {
+        const lpe = getLpe();
+        if (typeof lpe?.registerRailAction !== 'function') return false;
+        lpe.registerRailAction({
+            id: 'music-player',
+            title: 'Music Player',
+            icon: 'fa-music',
+            order: 30,
+            onClick: () => api.toggle(),
+            isActive: () => isOpen(),
+        });
+        fallbackSettings?.remove();
+        fallbackSettings = null;
+        return true;
+    };
+
     const api = Object.freeze({
-        version: 1, open() { root.open = true; }, getPlaylists: library.snapshot,
-        getLpeState: () => win.__lpeApi?.getState?.() ?? null,
+        version: 2,
+        open() { setOpen(true); },
+        close() { setOpen(false); },
+        toggle() { setOpen(!isOpen()); },
+        isOpen,
+        importYouTubePlaylist,
+        getPlaylists: library.snapshot,
+        getLpeState: () => getLpe()?.getState?.() ?? null,
         dispose() {
             if (disposed) return;
             disposed = true;
+            try { getLpe()?.unregisterRailAction?.('music-player'); } catch { /* ignore */ }
             if (typeof off === 'function') off();
             events.abort();
             win.clearInterval(interval);
             player.dispose();
             for (const [url, timer] of downloads) { win.clearTimeout(timer); win.URL.revokeObjectURL(url); }
             downloads.clear();
-            root.remove();
+            fallbackSettings?.remove();
+            popover.remove();
+            fab.remove();
             if (win.__lpeMusicPlayerApi === api) delete win.__lpeMusicPlayerApi;
         },
     });
     win.__lpeMusicPlayerApi = api;
     listen(win, 'pagehide', event => { if (!event.persisted) api.dispose(); });
-    host.append(root);
+    listen(win, 'lpe:rail-ready', registerOnRail);
+
+    const mountTarget = doc.body ?? host;
+    mountTarget.append(fab, popover);
+    if (!registerOnRail() && host && host !== doc.body) {
+        fallbackSettings = doc.createElement('details');
+        fallbackSettings.className = 'lpe-music-fallback-settings';
+        fallbackSettings.innerHTML = '<summary>LPE Music Player</summary><p>Standalone mode: open the floating Music Player widget.</p><button type="button" class="menu_button">Open Music Player</button>';
+        fallbackSettings.querySelector('button').addEventListener('click', () => setOpen(true), { signal: events.signal });
+        host.append(fallbackSettings);
+    }
     render();
     if (loadError) feedback.textContent = 'Saved playlists could not be read. You can import a backup.';
     return api;
