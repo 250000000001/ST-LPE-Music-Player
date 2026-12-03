@@ -6,7 +6,7 @@ import { loadYouTube } from './src/youtube.js';
 const storageKey = 'st-lpe-music-player:v1';
 const fabPosKey = 'st-lpe-music-player:fab-pos:v1';
 const markup = `
-<div class="lpe-music-popover-bar">
+<div class="lpe-music-popover-bar" data-role="popover-bar">
     <div class="lpe-music-brand">
         <span class="lpe-music-crest" aria-hidden="true">✦</span>
         <div>
@@ -134,9 +134,17 @@ export function mountMusicPlayer({ win, doc, host, lpeApi } = {}) {
         try { getLpe()?.syncRailExtensions?.(); } catch { /* ignore */ }
     };
     function setOpen(nextOpen) {
-        popover.hidden = !nextOpen;
-        fab.setAttribute('aria-expanded', String(Boolean(nextOpen)));
-        fab.classList.toggle('is-open', Boolean(nextOpen));
+        const wantOpen = Boolean(nextOpen);
+        popover.hidden = !wantOpen;
+        fab.setAttribute('aria-expanded', String(wantOpen));
+        fab.classList.toggle('is-open', wantOpen);
+        if (wantOpen) {
+            try {
+                const lpe = getLpe();
+                lpe?.notifyPanelOpened?.('music-player');
+                lpe?.bringPanelToFront?.('music-player');
+            } catch { /* ignore */ }
+        }
         syncRail();
     }
     const player = createPlayer({
@@ -167,8 +175,8 @@ export function mountMusicPlayer({ win, doc, host, lpeApi } = {}) {
     function drawTime({ duration, elapsed }) {
         const seek = field('seek');
         seek.disabled = !(Number.isFinite(duration) && duration > 0);
-        if (doc.activeElement !== seek) {
-            seek.max = seek.disabled ? 1 : duration;
+        seek.max = seek.disabled ? 1 : duration;
+        if (seek.disabled || doc.activeElement !== seek) {
             seek.value = seek.disabled ? 0 : elapsed;
         }
         field('time').textContent = time(elapsed) + ' / ' + time(duration);
@@ -310,14 +318,16 @@ export function mountMusicPlayer({ win, doc, host, lpeApi } = {}) {
         render();
         if (!picked.length) feedback.textContent = 'No supported audio files were selected.';
     }));
+    let importSeq = 0;
     listen(field('import'), 'change', safe(async () => {
         const input = field('import');
         const file = input.files[0];
         input.value = '';
         if (!file) return;
         if (file.size > 2_000_000) throw new Error('Playlist file is too large.');
+        const seq = ++importSeq;
         const json = await file.text();
-        if (!disposed) update(() => library.importJson(json));
+        if (!disposed && seq === importSeq) update(() => library.importJson(json));
     }));
     listen(field('repeat'), 'change', event => player.setRepeat(event.target.checked));
     listen(field('shuffle'), 'change', event => player.setShuffle(event.target.checked));
@@ -326,19 +336,96 @@ export function mountMusicPlayer({ win, doc, host, lpeApi } = {}) {
     listen(doc, 'keydown', event => {
         if (event.key === 'Escape' && isOpen()) setOpen(false);
     });
+    listen(win, 'lpe:panel-open', event => {
+        const openedId = String(event?.detail?.id || '').trim();
+        if (openedId && openedId !== 'music-player' && isOpen()) setOpen(false);
+    });
+    listen(popover, 'pointerdown', () => {
+        try { getLpe()?.bringPanelToFront?.('music-player'); } catch { /* ignore */ }
+    });
+    const popoverBar = root.querySelector('[data-role="popover-bar"]');
+    let popoverDrag = null;
+    if (popoverBar) {
+        listen(popoverBar, 'pointerdown', event => {
+            if (event.button !== 0 || event.isPrimary === false) return;
+            if (event.target?.closest?.('button, input, select, textarea, a, label')) return;
+            const rect = popover.getBoundingClientRect?.();
+            if (!rect) return;
+            popoverDrag = {
+                id: event.pointerId,
+                sx: event.clientX,
+                sy: event.clientY,
+                left: rect.left,
+                top: rect.top,
+                width: rect.width || popover.offsetWidth || 480,
+                height: rect.height || popover.offsetHeight || 420,
+                moved: false,
+            };
+            popoverBar.setPointerCapture?.(event.pointerId);
+        });
+        listen(popoverBar, 'pointermove', event => {
+            if (!popoverDrag || event.pointerId !== popoverDrag.id) return;
+            const dx = event.clientX - popoverDrag.sx;
+            const dy = event.clientY - popoverDrag.sy;
+            if (!popoverDrag.moved && Math.hypot(dx, dy) < 5) return;
+            popoverDrag.moved = true;
+            popover.classList.add('is-dragging', 'is-dragged');
+            popover.style.right = 'auto';
+            popover.style.bottom = 'auto';
+            const w = win.innerWidth || 1280;
+            const h = win.innerHeight || 720;
+            const curRect = popover.getBoundingClientRect?.();
+            const curW = Math.max(popover.offsetWidth || 0, curRect?.width || 0) || popoverDrag.width;
+            const curH = Math.max(popover.offsetHeight || 0, curRect?.height || 0) || popoverDrag.height;
+            const maxLeft = Math.floor(Math.max(8, w - curW - 8));
+            const maxTop = Math.floor(Math.max(8, h - curH - 8));
+            popover.style.left = Math.floor(Math.max(8, Math.min(maxLeft, popoverDrag.left + dx))) + 'px';
+            popover.style.top = Math.floor(Math.max(8, Math.min(maxTop, popoverDrag.top + dy))) + 'px';
+        });
+        const finishPopoverDrag = event => {
+            if (!popoverDrag || event.pointerId !== popoverDrag.id) return;
+            popover.classList.remove('is-dragging');
+            popoverDrag = null;
+        };
+        listen(popoverBar, 'pointerup', finishPopoverDrag);
+        listen(popoverBar, 'pointercancel', finishPopoverDrag);
+        listen(popoverBar, 'lostpointercapture', finishPopoverDrag);
+        listen(popoverBar, 'dblclick', event => {
+            if (event.target?.closest?.('button, input, a')) return;
+            popover.classList.remove('is-dragging', 'is-dragged');
+            popover.style.left = '';
+            popover.style.top = '';
+            popover.style.right = '';
+            popover.style.bottom = '';
+        });
+    }
 
     // Draggable FAB with persistent viewport coordinates
+    const clampFabPos = () => {
+        if (!fab.style.left && !fab.style.bottom) return;
+        const w = win.innerWidth || 1280;
+        const h = win.innerHeight || 720;
+        const curLeft = Number.parseFloat(fab.style.left);
+        const curBottom = Number.parseFloat(fab.style.bottom);
+        if (!Number.isFinite(curLeft) || !Number.isFinite(curBottom)) return;
+        const nextLeft = Math.round(Math.max(8, Math.min(w - (fab.offsetWidth || 88) - 8, curLeft)));
+        const nextBottom = Math.round(Math.max(8, Math.min(h - (fab.offsetHeight || 40) - 8, curBottom)));
+        fab.style.left = nextLeft + 'px';
+        fab.style.bottom = nextBottom + 'px';
+        fab.style.right = 'auto';
+    };
     try {
         const savedPos = JSON.parse(win.localStorage.getItem(fabPosKey) || 'null');
         if (savedPos && Number.isFinite(savedPos.left) && Number.isFinite(savedPos.bottom)) {
-            fab.style.left = Math.max(8, savedPos.left) + 'px';
-            fab.style.bottom = Math.max(8, savedPos.bottom) + 'px';
+            fab.style.left = savedPos.left + 'px';
+            fab.style.bottom = savedPos.bottom + 'px';
             fab.style.right = 'auto';
         }
     } catch { /* ignore */ }
     let dragState = null;
     let suppressFabClick = false;
     listen(fab, 'pointerdown', event => {
+        suppressFabClick = false;
         if (event.button !== 0 || event.isPrimary === false) return;
         const rect = fab.getBoundingClientRect?.();
         if (!rect) return;
@@ -361,7 +448,7 @@ export function mountMusicPlayer({ win, doc, host, lpeApi } = {}) {
     });
     const finishFabDrag = event => {
         if (!dragState || event.pointerId !== dragState.id) return;
-        if (dragState.moved) {
+        if (event.type === 'pointerup' && dragState.moved) {
             suppressFabClick = true;
             try {
                 win.localStorage.setItem(fabPosKey, JSON.stringify({
@@ -374,6 +461,8 @@ export function mountMusicPlayer({ win, doc, host, lpeApi } = {}) {
     };
     listen(fab, 'pointerup', finishFabDrag);
     listen(fab, 'pointercancel', finishFabDrag);
+    listen(fab, 'lostpointercapture', finishFabDrag);
+    listen(win, 'resize', clampFabPos);
     listen(fab, 'click', () => {
         if (suppressFabClick) { suppressFabClick = false; return; }
         setOpen(!isOpen());
@@ -383,9 +472,21 @@ export function mountMusicPlayer({ win, doc, host, lpeApi } = {}) {
     const off = win.__lpeV2Api?.on?.('CHAT_LOADED', () => player.pause());
 
     let fallbackSettings = null;
+    let panelRegistered = false;
+    const registerPanelBridge = () => {
+        const lpe = getLpe();
+        if (panelRegistered || typeof lpe?.registerPanel !== 'function') return false;
+        panelRegistered = lpe.registerPanel({
+            id: 'music-player',
+            close: () => setOpen(false),
+            getElement: () => popover,
+        }) !== false;
+        return panelRegistered;
+    };
     const registerOnRail = () => {
         const lpe = getLpe();
         if (typeof lpe?.registerRailAction !== 'function') return false;
+        registerPanelBridge();
         lpe.registerRailAction({
             id: 'music-player',
             title: 'Music Player',
@@ -411,6 +512,7 @@ export function mountMusicPlayer({ win, doc, host, lpeApi } = {}) {
         dispose() {
             if (disposed) return;
             disposed = true;
+            try { getLpe()?.unregisterPanel?.('music-player'); } catch { /* ignore */ }
             try { getLpe()?.unregisterRailAction?.('music-player'); } catch { /* ignore */ }
             if (typeof off === 'function') off();
             events.abort();
@@ -427,9 +529,12 @@ export function mountMusicPlayer({ win, doc, host, lpeApi } = {}) {
     win.__lpeMusicPlayerApi = api;
     listen(win, 'pagehide', event => { if (!event.persisted) api.dispose(); });
     listen(win, 'lpe:rail-ready', registerOnRail);
+    listen(win, 'lpe:control-center-ready', registerPanelBridge);
 
     const mountTarget = doc.body ?? host;
     mountTarget.append(fab, popover);
+    clampFabPos();
+    registerPanelBridge();
     if (!registerOnRail() && host && host !== doc.body) {
         fallbackSettings = doc.createElement('details');
         fallbackSettings.className = 'lpe-music-fallback-settings';

@@ -268,7 +268,19 @@
     backdrop-filter: blur(14px);
     border-bottom: 1px solid var(--lpe-music-gold-line);
     box-shadow: 0 1px 0 rgba(0, 0, 0, 0.45), 0 6px 14px -8px rgba(0, 0, 0, 0.6);
+    cursor: grab;
+    user-select: none;
+    touch-action: none;
 }
+.lpe-music-popover-bar button,
+.lpe-music-popover-bar input,
+.lpe-music-popover-bar a { cursor: pointer; }
+#lpe_music_popover.is-dragging,
+#lpe_music_popover.is-dragged {
+    animation: none;
+    transform: none;
+}
+#lpe_music_popover.is-dragging .lpe-music-popover-bar { cursor: grabbing; }
 .lpe-music-brand {
     display: flex;
     align-items: center;
