@@ -508,6 +508,10 @@ export function mountMusicPlayer({ win, doc, host, lpeApi } = {}) {
         isOpen,
         importYouTubePlaylist,
         getPlaylists: library.snapshot,
+        playCue(index) {
+            if (!Number.isInteger(index) || index < 0 || !active()?.tracks?.[index]) throw new Error('Choose a track in the active playlist.');
+            return play('curated', index);
+        },
         getLpeState: () => getLpe()?.getState?.() ?? null,
         dispose() {
             if (disposed) return;
